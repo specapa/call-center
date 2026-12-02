@@ -370,3 +370,150 @@ SELECT *
 FROM mv_campaign_performance_summary
 WHERE (%(campaign_id)s::bigint IS NULL OR campaign_id = %(campaign_id)s::bigint)
 ORDER BY campaign_id
+
+-- name: script_funnel_depth
+WITH RECURSIVE tree AS (
+    SELECT
+        id,
+        script_id,
+        1 AS depth
+    FROM script_nodes
+    WHERE parent_node_id IS NULL
+      AND (%(script_id)s::bigint IS NULL OR script_id = %(script_id)s::bigint)
+    UNION ALL
+    SELECT
+        n.id,
+        n.script_id,
+        t.depth + 1
+    FROM script_nodes n
+    JOIN tree t ON n.parent_node_id = t.id
+),
+call_depth AS (
+    SELECT
+        cl.id AS call_id,
+        cl.script_id,
+        cl.outcome::text AS outcome,
+        MAX(t.depth) AS max_depth
+    FROM calls cl
+    JOIN call_steps cs ON cs.call_id = cl.id
+    JOIN tree t ON t.id = cs.node_id
+    WHERE (%(script_id)s::bigint IS NULL OR cl.script_id = %(script_id)s::bigint)
+      AND (%(date_from)s::timestamptz IS NULL OR cl.started_at >= %(date_from)s::timestamptz)
+      AND (%(date_to)s::timestamptz IS NULL OR cl.started_at < %(date_to)s::timestamptz)
+    GROUP BY cl.id, cl.script_id, cl.outcome
+),
+levels AS (
+    SELECT DISTINCT script_id, depth
+    FROM tree
+),
+reached AS (
+    SELECT
+        lv.script_id,
+        lv.depth,
+        COUNT(cd.call_id) FILTER (WHERE cd.max_depth >= lv.depth) AS calls_reached,
+        COUNT(cd.call_id) FILTER (
+            WHERE cd.max_depth >= lv.depth AND cd.outcome = 'interested'
+        ) AS interested_calls
+    FROM levels lv
+    LEFT JOIN call_depth cd ON cd.script_id = lv.script_id
+    GROUP BY lv.script_id, lv.depth
+),
+deals_at AS (
+    SELECT
+        lv.script_id,
+        lv.depth,
+        COUNT(DISTINCT d.id) AS deals_count
+    FROM levels lv
+    LEFT JOIN call_depth cd
+        ON cd.script_id = lv.script_id
+       AND cd.max_depth >= lv.depth
+    LEFT JOIN deals d ON d.call_id = cd.call_id
+    GROUP BY lv.script_id, lv.depth
+),
+avg_depth AS (
+    SELECT script_id, ROUND(AVG(max_depth)::numeric, 2) AS avg_max_depth
+    FROM call_depth
+    GROUP BY script_id
+)
+SELECT
+    r.script_id,
+    r.depth,
+    r.calls_reached,
+    CASE
+        WHEN r.depth = 1 THEN 100.00
+        ELSE ROUND(100.0 * r.calls_reached / NULLIF(root.calls_reached, 0), 2)
+    END AS retention_pct,
+    ROUND(100.0 * r.interested_calls / NULLIF(r.calls_reached, 0), 2) AS interested_pct,
+    COALESCE(da.deals_count, 0) AS deals_count,
+    ROUND(100.0 * COALESCE(da.deals_count, 0) / NULLIF(r.calls_reached, 0), 2) AS deal_pct,
+    ad.avg_max_depth
+FROM reached r
+LEFT JOIN reached root ON root.script_id = r.script_id AND root.depth = 1
+LEFT JOIN deals_at da ON da.script_id = r.script_id AND da.depth = r.depth
+LEFT JOIN avg_depth ad ON ad.script_id = r.script_id
+ORDER BY r.script_id, r.depth
+
+-- name: script_dropoff
+WITH RECURSIVE tree AS (
+    SELECT
+        id,
+        script_id,
+        title,
+        step_type,
+        1 AS depth,
+        title::text AS node_path
+    FROM script_nodes
+    WHERE parent_node_id IS NULL
+      AND (%(script_id)s::bigint IS NULL OR script_id = %(script_id)s::bigint)
+    UNION ALL
+    SELECT
+        n.id,
+        n.script_id,
+        n.title,
+        n.step_type,
+        t.depth + 1,
+        t.node_path || ' > ' || n.title
+    FROM script_nodes n
+    JOIN tree t ON n.parent_node_id = t.id
+),
+last_step AS (
+    SELECT DISTINCT ON (cs.call_id)
+        cs.call_id,
+        cs.node_id,
+        cs.client_reaction,
+        cl.outcome::text AS outcome
+    FROM call_steps cs
+    JOIN calls cl ON cl.id = cs.call_id
+    WHERE (%(script_id)s::bigint IS NULL OR cl.script_id = %(script_id)s::bigint)
+      AND (%(date_from)s::timestamptz IS NULL OR cl.started_at >= %(date_from)s::timestamptz)
+      AND (%(date_to)s::timestamptz IS NULL OR cl.started_at < %(date_to)s::timestamptz)
+    ORDER BY cs.call_id, cs.step_order DESC
+),
+passed AS (
+    SELECT t.id AS node_id, COUNT(DISTINCT cs.call_id) AS calls_passed
+    FROM tree t
+    JOIN call_steps cs ON cs.node_id = t.id
+    JOIN calls cl ON cl.id = cs.call_id
+    WHERE (%(date_from)s::timestamptz IS NULL OR cl.started_at >= %(date_from)s::timestamptz)
+      AND (%(date_to)s::timestamptz IS NULL OR cl.started_at < %(date_to)s::timestamptz)
+    GROUP BY t.id
+)
+SELECT
+    t.script_id,
+    t.id AS node_id,
+    t.title,
+    t.step_type,
+    t.depth,
+    t.node_path,
+    p.calls_passed,
+    COUNT(ls.call_id) AS dropoffs,
+    ROUND(100.0 * COUNT(ls.call_id) / NULLIF(p.calls_passed, 0), 2) AS dropoff_pct
+FROM tree t
+JOIN passed p ON p.node_id = t.id
+LEFT JOIN last_step ls
+    ON ls.node_id = t.id
+   AND ls.client_reaction IN ('hangup', 'objection')
+   AND ls.outcome NOT IN ('interested', 'no_answer', 'busy', 'voicemail')
+GROUP BY t.script_id, t.id, t.title, t.step_type, t.depth, t.node_path, p.calls_passed
+HAVING COUNT(ls.call_id) > 0
+ORDER BY t.script_id, t.depth, t.id

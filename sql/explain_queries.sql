@@ -41,3 +41,27 @@ WHERE co.industry = %(industry)s
   AND cl.started_at >= %(date_from)s
   AND cl.started_at < %(date_to)s
 GROUP BY co.industry, co.status
+
+-- name: script_funnel_depth
+-- OFFSET 0 не даёт планировщику слить поиск в одно хеш-соединение со всей call_steps:
+-- рекурсивная CTE оценивается слишком широко, и индекс узла тогда не используется.
+WITH RECURSIVE tree AS (
+    SELECT id, 1 AS depth
+    FROM script_nodes
+    WHERE script_id = %(script_id)s
+      AND parent_node_id IS NULL
+    UNION ALL
+    SELECT n.id, tree.depth + 1
+    FROM script_nodes n
+    JOIN tree ON n.parent_node_id = tree.id
+)
+SELECT tree.depth, COUNT(cs.id) AS steps
+FROM tree
+JOIN LATERAL (
+    SELECT id
+    FROM call_steps
+    WHERE node_id = tree.id
+    OFFSET 0
+) cs ON TRUE
+GROUP BY tree.depth
+ORDER BY tree.depth

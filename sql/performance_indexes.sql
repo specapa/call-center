@@ -22,3 +22,11 @@ CREATE INDEX IF NOT EXISTS ix_opt_contacts_phone_trgm
 
 CREATE INDEX IF NOT EXISTS ix_opt_companies_industry_status
     ON companies (industry, status);
+
+-- Эти два индекса создаёт миграция 003. Здесь они повторены, чтобы бенчмарк
+-- после DROP INDEX вернул их командой из этого файла.
+CREATE INDEX IF NOT EXISTS ix_script_nodes_script_parent
+    ON script_nodes (script_id, parent_node_id);
+
+CREATE INDEX IF NOT EXISTS ix_call_steps_node_call
+    ON call_steps (node_id, call_id);
