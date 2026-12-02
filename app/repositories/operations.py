@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from psycopg import AsyncConnection
+from psycopg.types.json import Jsonb
 
 from app.core.sql_loader import analytics_sql
 from app.repositories.common import execute, fetch_all, fetch_one
+from app.repositories.entities import NODE_TREE_SQL
 
 
 async def populate_campaign(conn: AsyncConnection, campaign_id: int, data: dict[str, Any]) -> int:
@@ -117,10 +120,36 @@ async def load_claimed_lead(conn: AsyncConnection, assignment_id: int) -> dict[s
         {"contact_id": lead["contact_id"]},
     )
     lead["recent_calls"] = calls
+    if lead["script_id"] is None:
+        lead["nodes"] = []
+    else:
+        lead["nodes"] = await fetch_all(conn, NODE_TREE_SQL, {"script_id": lead["script_id"]})
     return lead
 
 
+def _steps_param(steps: list[dict[str, Any]] | None):
+    if not steps:
+        return None
+    payload = []
+    for step in steps:
+        reached = step["reached_at"]
+        if isinstance(reached, datetime):
+            reached = reached.isoformat()
+        payload.append(
+            {
+                "node_id": step["node_id"],
+                "step_order": step["step_order"],
+                "reached_at": reached,
+                "duration_sec": step.get("duration_sec", 0),
+                "client_reaction": step.get("client_reaction", "neutral"),
+            }
+        )
+    return Jsonb(payload)
+
+
 async def complete_call(conn: AsyncConnection, data: dict[str, Any]) -> dict[str, Any]:
+    payload = dict(data)
+    payload["steps"] = _steps_param(payload.get("steps"))
     row = await fetch_one(
         conn,
         """
@@ -134,19 +163,20 @@ async def complete_call(conn: AsyncConnection, data: dict[str, Any]) -> dict[str
             %(outcome)s::call_outcome,
             %(notes)s,
             %(deal_amount)s,
-            %(deal_stage)s::deal_stage
+            %(deal_stage)s::deal_stage,
+            %(steps)s::jsonb
         )
         """,
-        data,
+        payload,
     )
     assert row is not None
-    if data.get("quality_rating") is not None:
+    if payload.get("quality_rating") is not None:
         await execute(
             conn,
             "UPDATE calls SET quality_rating = %(quality_rating)s WHERE id = %(call_id)s",
-            {"quality_rating": data["quality_rating"], "call_id": row["call_id"]},
+            {"quality_rating": payload["quality_rating"], "call_id": row["call_id"]},
         )
-    row["quality_rating"] = data.get("quality_rating")
+    row["quality_rating"] = payload.get("quality_rating")
     return row
 
 
