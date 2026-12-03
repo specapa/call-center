@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from app.schemas.entities import CallOutcome, CallRead, DealStage
+from app.schemas.entities import CallOutcome, CallRead, DealStage, ScriptNodeRead
 
 
 class PopulateCampaign(BaseModel):
@@ -43,7 +43,16 @@ class ClaimedLead(BaseModel):
     script_id: int | None = None
     script_title: str | None = None
     script_body: str | None = None
+    nodes: list[ScriptNodeRead] = Field(default_factory=list)
     recent_calls: list[CallRead]
+
+
+class CallStepInput(BaseModel):
+    node_id: int
+    step_order: int = Field(ge=1, le=32767)
+    reached_at: datetime
+    duration_sec: int = Field(default=0, ge=0)
+    client_reaction: Literal["positive", "neutral", "objection", "hangup"] = "neutral"
 
 
 class CompleteCall(BaseModel):
@@ -57,6 +66,7 @@ class CompleteCall(BaseModel):
     deal_amount: Decimal | None = None
     deal_stage: DealStage | None = None
     quality_rating: int | None = Field(default=None, ge=1, le=5)
+    steps: list[CallStepInput] | None = None
 
 
 class CompleteCallResult(BaseModel):

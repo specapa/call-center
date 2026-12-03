@@ -528,6 +528,72 @@ async def create_script(conn: AsyncConnection, data: dict[str, Any]) -> dict[str
     return await get_script(conn, row["id"])
 
 
+NODE_TREE_SQL = """
+WITH RECURSIVE tree AS (
+    SELECT
+        id,
+        script_id,
+        parent_node_id,
+        step_type,
+        title,
+        prompt_text,
+        sort_order,
+        is_terminal,
+        created_at,
+        1 AS depth,
+        title::text AS path
+    FROM script_nodes
+    WHERE script_id = %(script_id)s
+      AND parent_node_id IS NULL
+    UNION ALL
+    SELECT
+        n.id,
+        n.script_id,
+        n.parent_node_id,
+        n.step_type,
+        n.title,
+        n.prompt_text,
+        n.sort_order,
+        n.is_terminal,
+        n.created_at,
+        t.depth + 1,
+        t.path || ' > ' || n.title
+    FROM script_nodes n
+    JOIN tree t ON n.parent_node_id = t.id
+)
+SELECT *
+FROM tree
+ORDER BY depth, sort_order, id
+"""
+
+
+async def create_script_node(conn: AsyncConnection, script_id: int, data: dict[str, Any]) -> dict[str, Any]:
+    await get_script(conn, script_id)
+    row = await fetch_one(
+        conn,
+        """
+        INSERT INTO script_nodes (
+            script_id, parent_node_id, step_type, title, prompt_text, sort_order, is_terminal
+        )
+        VALUES (
+            %(script_id)s, %(parent_node_id)s, %(step_type)s, %(title)s,
+            %(prompt_text)s, %(sort_order)s, %(is_terminal)s
+        )
+        RETURNING
+            id, script_id, parent_node_id, step_type, title, prompt_text,
+            sort_order, is_terminal, created_at
+        """,
+        {**data, "script_id": script_id},
+    )
+    assert row is not None
+    return row
+
+
+async def list_script_nodes(conn: AsyncConnection, script_id: int) -> list[dict[str, Any]]:
+    await get_script(conn, script_id)
+    return await fetch_all(conn, NODE_TREE_SQL, {"script_id": script_id})
+
+
 async def get_script(conn: AsyncConnection, script_id: int) -> dict[str, Any]:
     row = await fetch_one(
         conn,

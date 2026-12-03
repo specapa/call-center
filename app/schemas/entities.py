@@ -191,6 +191,44 @@ class ScriptRead(BaseModel):
     created_at: datetime
 
 
+StepType = Literal[
+    "greeting",
+    "qualification",
+    "pitch",
+    "objection_handling",
+    "closing",
+    "rejection",
+]
+
+
+class ScriptNodeCreate(BaseModel):
+    parent_node_id: int | None = None
+    step_type: StepType
+    title: str = Field(min_length=1, max_length=150)
+    prompt_text: str = Field(min_length=1)
+    sort_order: int = Field(default=0, ge=-32768, le=32767)
+    is_terminal: bool = False
+
+
+class ScriptNodeRead(BaseModel):
+    id: int
+    script_id: int
+    parent_node_id: int | None
+    step_type: str
+    title: str
+    prompt_text: str
+    sort_order: int
+    is_terminal: bool
+    created_at: datetime
+    depth: int | None = None
+    path: str | None = None
+
+
+class ScriptTreeRead(BaseModel):
+    script_id: int
+    nodes: list[ScriptNodeRead]
+
+
 class TagCreate(BaseModel):
     name: str = Field(min_length=2, max_length=80)
     category: str = Field(min_length=2, max_length=80)
