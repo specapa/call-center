@@ -194,5 +194,7 @@ async def test_all_analytics_match_the_control_set(conn, client):
         "/api/v1/analytics/active-queue",
         "/api/v1/analytics/operator-daily-kpi",
         "/api/v1/analytics/campaign-summary",
+        "/api/v1/analytics/script-funnel-depth",
+        "/api/v1/analytics/script-dropoff",
     ):
         assert (await client.get(path)).status_code == 200

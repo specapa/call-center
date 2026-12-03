@@ -30,26 +30,31 @@ INDEXES = [
     "ix_opt_contacts_name_trgm",
     "ix_opt_contacts_phone_trgm",
     "ix_opt_companies_industry_status",
+    "ix_script_nodes_script_parent",
+    "ix_call_steps_node_call",
 ]
-QUERIES = ("queue_next", "operator_calls", "contact_search", "industry_calls")
+QUERIES = ("queue_next", "operator_calls", "contact_search", "industry_calls", "script_funnel_depth")
 
 
 def main() -> None:
     queries = load_named_sql("sql/explain_queries.sql")
     with psycopg.connect(migrator_dsn(), autocommit=True, row_factory=dict_row) as conn:
         calls = conn.execute("SELECT COUNT(*) AS n FROM calls").fetchone()["n"]
-        if calls < 100_000:
-            raise SystemExit("В calls меньше 100 000 строк. Сначала: python scripts/seed_large.py --reset")
+        steps = conn.execute("SELECT COUNT(*) AS n FROM call_steps").fetchone()["n"]
+        if calls < 100_000 or steps < 150_000:
+            raise SystemExit(
+                "Нужны calls >= 100 000 и call_steps >= 150 000. Сначала: python scripts/seed_large.py --reset"
+            )
         drop_indexes(conn)
-        conn.execute("ANALYZE campaign_assignments, calls, contacts, companies")
+        conn.execute("ANALYZE campaign_assignments, calls, contacts, companies, script_nodes, call_steps")
         params = probe_params(conn)
         before = {name: measure(conn, queries[name], params) for name in QUERIES}
         insert_before, update_before = write_overhead(conn)
         create_indexes(conn)
-        conn.execute("ANALYZE campaign_assignments, calls, contacts, companies")
+        conn.execute("ANALYZE campaign_assignments, calls, contacts, companies, script_nodes, call_steps")
         after = {name: measure(conn, queries[name], params) for name in QUERIES}
         insert_after, update_after = write_overhead(conn)
-    report = render(before, after, insert_before, insert_after, update_before, update_after, calls)
+    report = render(before, after, insert_before, insert_after, update_before, update_after, calls, steps)
     destination = ROOT / "docs" / "benchmarks.md"
     destination.write_text(report, encoding="utf-8")
     print(destination)
@@ -112,6 +117,16 @@ def probe_params(conn: psycopg.Connection) -> dict:
         "outcomes": ["no_answer", "busy", "interested", "rejected", "callback_requested"],
         "name_pattern": "%нет-такого-имени%",
         "phone_pattern": f"%{sample['phone'][-7:]}%",
+        "script_id": conn.execute(
+            """
+            SELECT n.script_id
+            FROM call_steps cs
+            JOIN script_nodes n ON n.id = cs.node_id
+            GROUP BY n.script_id
+            ORDER BY COUNT(*) DESC
+            LIMIT 1
+            """
+        ).fetchone()["script_id"],
     }
 
 
@@ -128,14 +143,20 @@ def summarize(plan: str) -> dict:
     planning = re.search(r"Planning Time: ([0-9.]+) ms", plan)
     buffers = re.search(r"Buffers: shared hit=(\d+)(?: read=(\d+))?", plan)
     scan = "unknown"
+    preferred = None
+    kinds = ("Index Only Scan", "Bitmap Index Scan", "Bitmap Heap Scan", "Index Scan", "Seq Scan", "Nested Loop")
     for line in plan.splitlines():
         stripped = line.strip()
-        for kind in ("Index Only Scan", "Bitmap Index Scan", "Bitmap Heap Scan", "Index Scan", "Seq Scan", "Nested Loop"):
-            if kind in stripped:
-                scan = kind
-                break
-        if scan != "unknown":
+        matched = next((kind for kind in kinds if kind in stripped), None)
+        if matched is None:
+            continue
+        if scan == "unknown":
+            scan = matched
+        if "call_steps" in stripped:
+            preferred = matched
             break
+    if preferred is not None:
+        scan = preferred
     return {
         "execution_ms": float(execution.group(1) if execution else 0),
         "planning_ms": float(planning.group(1) if planning else 0),
@@ -202,11 +223,11 @@ def time_update(conn: psycopg.Connection) -> float:
     return (time.perf_counter() - started_at) * 1000
 
 
-def render(before, after, insert_before, insert_after, update_before, update_after, calls: int) -> str:
+def render(before, after, insert_before, insert_after, update_before, update_after, calls: int, steps: int) -> str:
     lines = [
         "# Бенчмарки очереди и журнала звонков",
         "",
-        f"Набор: {calls} строк в `calls`. Каждый запрос прогрет одним `EXPLAIN (ANALYZE, BUFFERS)`, в таблицу попал второй прогон.",
+        f"Набор: {calls} строк в `calls`, {steps} строк в `call_steps`. Каждый запрос прогрет одним `EXPLAIN (ANALYZE, BUFFERS)`, в таблицу попал второй прогон.",
         "Буферы — первая строка `Buffers` корневого узла (shared hit / read).",
         "Время записи измерено на транзакции, которая откатывается: 2 000 `INSERT` в `calls` и `UPDATE` приоритета у 3 000 назначений.",
         "Пользовательские триггеры `calls` на время вставки отключены, ограничения `CHECK` и `EXCLUDE` остаются.",
@@ -219,6 +240,7 @@ def render(before, after, insert_before, insert_after, update_before, update_aft
         "operator_calls": "Звонки оператора за период",
         "contact_search": "Поиск контакта по подстроке",
         "industry_calls": "Индустрия и статус + звонки",
+        "script_funnel_depth": "Глубина воронки скрипта",
     }
     for name in QUERIES:
         left, right = before[name], after[name]
@@ -251,13 +273,20 @@ def render(before, after, insert_before, insert_after, update_before, update_aft
             "- `ix_opt_calls_contact_started` — соединение компании с её звонками.",
             "- `ix_opt_contacts_name_trgm` и `ix_opt_contacts_phone_trgm` — GIN `pg_trgm` для `ILIKE`.",
             "- `ix_opt_companies_industry_status` — отбор компаний по индустрии и статусу.",
+            "- `ix_script_nodes_script_parent` — рекурсивный обход дерева скрипта от родителя.",
+            "- `ix_call_steps_node_call` — соединение узла с шагами звонков, которые через него прошли.",
             "",
             "Частичный индекс очереди хранит только `new` и `callback` и уже отсортирован по `priority DESC`, "
             "поэтому захват лида не сортирует всю кампанию. Узкий интервал звонков оператора читается "
             "составным индексом `(operator_id, started_at, outcome)`, а не всеми звонками оператора через индекс внешнего ключа. "
             "`pg_trgm` нужен для `ILIKE '%фрагмент%'`: B-tree такой предикат не обслуживает. "
             "Отбор компаний по индустрии и статусу уходит с полного скана `companies` на bitmap-индекс. "
-            "Плата видна на `UPDATE` назначений: частичный индекс очереди приходится поддерживать.",
+            "Плата видна на `UPDATE` назначений: частичный индекс очереди приходится поддерживать. "
+            "Глубина воронки ищет шаги каждого узла отдельно: `OFFSET 0` не даёт слить это в хеш по всей `call_steps`, "
+            "иначе индекс не выбирается из-за завышенной оценки рекурсивной CTE. "
+            "Без `ix_call_steps_node_call` каждый из девяти узлов читает таблицу шагов последовательно, "
+            "с индексом план переходит на bitmap по `node_id`. "
+            "`script_nodes` на этом наборе — 144 строки, поэтому `ix_script_nodes_script_parent` план не меняет.",
             "",
             "## Планы",
             "",

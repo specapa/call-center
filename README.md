@@ -69,14 +69,18 @@ python scripts/benchmark.py
 python scripts/refresh_campaign_summary.py
 ```
 
-`seed_large` пишет не меньше 20 000 контактов, 30 000 назначений и 100 000 звонков через `COPY`. `benchmark.py` снимает `EXPLAIN (ANALYZE, BUFFERS)` до и после индексов и перезаписывает [docs/benchmarks.md](docs/benchmarks.md). Индексы `ix_opt_*` не входят в миграции: их создаёт бенчмарк, чтобы сравнение «до/после» было честным.
+`seed_large` пишет не меньше 20 000 контактов, 30 000 назначений, 100 000 звонков и 150 000 шагов через `COPY`. `benchmark.py` снимает `EXPLAIN (ANALYZE, BUFFERS)` до и после индексов и перезаписывает [docs/benchmarks.md](docs/benchmarks.md). Индексы `ix_opt_*` не входят в миграции: их создаёт бенчмарк, чтобы сравнение «до/после» было честным. Индексы дерева и шагов создаёт миграция 003; бенчмарк снимает их на время замера и возвращает тем же файлом.
 
 Откат и повторное применение второй миграции на отдельной базе делает `tests/test_migration_roundtrip.py`. Вручную на базе, где допустимо сменить схему:
 
 ```bash
 alembic downgrade 001_initial
 alembic upgrade head
+alembic downgrade -1
+alembic upgrade head
 ```
+
+`downgrade -1` снимает дерево скрипта и возвращает прежнюю `fn_complete_call`. Повторный `upgrade head` ставит ревизию 003 обратно.
 
 ## API
 
@@ -85,10 +89,14 @@ alembic upgrade head
 | Метод | Путь | Смысл |
 | --- | --- | --- |
 | POST | `/campaigns/{id}/populate` | Очередь по отрасли, региону и тегам, DNC не попадает |
-| POST | `/campaigns/{id}/claim-next` | Следующий лид, активный скрипт и последние звонки |
-| POST | `/calls/complete` | Звонок, статус назначения, DNC или сделка |
+| POST | `/campaigns/{id}/claim-next` | Следующий лид, активный скрипт, его узлы и последние звонки |
+| POST | `/scripts/{id}/nodes` | Узел дерева. Второй корень — 409, чужой родитель или цикл — 400 |
+| GET | `/scripts/{id}/tree` | Узлы с глубиной и путём от корня |
+| POST | `/calls/complete` | Звонок, необязательные шаги, статус назначения, DNC или сделка |
 | POST | `/imports/contacts` | CSV/JSON, битые строки остаются в `batch_import_errors` |
-| GET | `/analytics/...` | Восемь отчётов, очередь, дневная квота, витрина |
+| GET | `/analytics/script-funnel-depth` | Дошедшие до глубины, удержание, интерес и сделки |
+| GET | `/analytics/script-dropoff` | Узлы, где неуспешный звонок закончился сбросом или возражением |
+| GET | `/analytics/...` | Остальные отчёты, очередь, дневная квота, витрина |
 | POST | `/analytics/campaign-summary/refresh` | Обновление витрины |
 
 Коды PostgreSQL: `23505` и `23P01` → 409, `23503` → 404 или 409, `23514` → 422, `P0001` → 400 или 409, `40001` → 409. Заголовок `X-Actor` попадает в `audit_log.changed_by`.

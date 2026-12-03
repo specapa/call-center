@@ -21,6 +21,7 @@ from psycopg.rows import dict_row
 
 from app.domain.regions import FEDERAL_DISTRICTS, federal_district, timezone_for_region
 from scripts.db import app_dsn, migrator_dsn
+from scripts.script_tree import insert_tree, plan, write_steps
 
 UTC = timezone.utc
 RNG = random.Random(7)
@@ -67,7 +68,7 @@ def reset_database() -> None:
             """
             TRUNCATE TABLE
                 audit_log, batch_import_errors, batch_import_jobs,
-                deals, calls, campaign_assignments, contact_tags,
+                call_steps, deals, calls, script_nodes, campaign_assignments, contact_tags,
                 scripts, campaigns, contacts, companies, tags,
                 operator_profiles, operators
             RESTART IDENTITY CASCADE
@@ -103,6 +104,8 @@ def main() -> None:
                 + (SELECT COUNT(*) FROM campaign_assignments)
                 + (SELECT COUNT(*) FROM calls)
                 + (SELECT COUNT(*) FROM deals)
+                + (SELECT COUNT(*) FROM script_nodes)
+                + (SELECT COUNT(*) FROM call_steps)
                 AS total
             """
         ).fetchone()["total"]
@@ -120,6 +123,8 @@ def main() -> None:
             "campaign_assignments",
             "calls",
             "deals",
+            "script_nodes",
+            "call_steps",
             "audit_log",
         ):
             count = conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
@@ -136,8 +141,13 @@ def load(conn: psycopg.Connection) -> None:
     insert_contact_tags(conn, contacts, tags)
     campaigns = insert_campaigns(conn)
     scripts = insert_scripts(conn, campaigns)
+    node_index = {
+        script["id"]: insert_tree(conn, script["id"])
+        for versions in scripts.values()
+        for script in versions
+    }
     assignments = insert_assignments(conn, campaigns, contacts, operators)
-    insert_calls_and_deals(conn, assignments, campaigns, scripts)
+    insert_calls_and_deals(conn, assignments, campaigns, scripts, node_index)
     finalize_campaigns(conn, campaigns)
     touch_audit_samples(conn)
     conn.execute("SELECT fn_recalculate_lead_scores()")
@@ -388,7 +398,7 @@ def insert_assignments(conn, campaigns, contacts, operators) -> list[dict]:
     return assignments
 
 
-def insert_calls_and_deals(conn, assignments, campaigns, scripts) -> None:
+def insert_calls_and_deals(conn, assignments, campaigns, scripts, node_index) -> None:
     clocks = {
         row["assigned_operator_id"]: datetime(2026, 5, 2, 8, 0, tzinfo=UTC) + timedelta(hours=index)
         for index, row in enumerate(assignments)
@@ -430,6 +440,17 @@ def insert_calls_and_deals(conn, assignments, campaigns, scripts) -> None:
                     f"Итог {outcome}",
                 ),
             ).fetchone()
+            keys, reaction = plan(outcome, assignment["id"])
+            if keys:
+                write_steps(
+                    conn,
+                    call["id"],
+                    node_index[script["id"]],
+                    keys,
+                    reaction,
+                    started,
+                    duration,
+                )
             if outcome == "interested":
                 conn.execute(
                     """

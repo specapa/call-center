@@ -16,8 +16,12 @@ erDiagram
     campaigns ||--o{ scripts : "1:N версии"
     campaigns ||--o{ campaign_assignments : "очередь"
     scripts ||--o{ calls : "по скрипту"
+    scripts ||--o{ script_nodes : "дерево"
+    script_nodes ||--o{ script_nodes : "родитель"
 
     campaign_assignments ||--o{ calls : "попытки"
     calls ||--o| deals : "1:1 interested"
+    calls ||--o{ call_steps : "путь"
+    script_nodes ||--o{ call_steps : "узел"
 
     batch_import_jobs ||--o{ batch_import_errors : "ошибки строк"

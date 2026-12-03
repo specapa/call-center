@@ -154,6 +154,7 @@ async def test_queue_claim_and_conversion(client):
     assert lead["phone"] == "+74952000001"
     assert lead["script_title"] == "Основной"
     assert lead["attempts_count"] == 0
+    assert lead["nodes"] == []
 
     started = datetime(2026, 6, 2, 9, 0, tzinfo=UTC)
     completed = await client.post(
