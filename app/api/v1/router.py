@@ -30,7 +30,10 @@ from app.schemas.entities import (
     OperatorRead,
     OperatorUpdate,
     ScriptCreate,
+    ScriptNodeCreate,
+    ScriptNodeRead,
     ScriptRead,
+    ScriptTreeRead,
     ScriptUpdate,
     TagCreate,
     TagRead,
@@ -354,6 +357,36 @@ async def delete_script(script_id: int, conn: AsyncConnection = Depends(get_conn
     return Response(status_code=204)
 
 
+@router.post(
+    "/scripts/{script_id}/nodes",
+    response_model=ScriptNodeRead,
+    status_code=201,
+    tags=["scripts"],
+    responses=ERROR_RESPONSES,
+    summary="Добавить узел дерева скрипта",
+)
+async def create_script_node(
+    script_id: int,
+    payload: ScriptNodeCreate,
+    conn: AsyncConnection = Depends(get_conn),
+) -> dict:
+    """Второй корень скрипта — 409, родитель из другого скрипта или цикл — 400."""
+    return await entities.create_script_node(conn, script_id, payload.model_dump())
+
+
+@router.get(
+    "/scripts/{script_id}/tree",
+    response_model=ScriptTreeRead,
+    tags=["scripts"],
+    responses=ERROR_RESPONSES,
+    summary="Дерево скрипта",
+)
+async def script_tree(script_id: int, conn: AsyncConnection = Depends(get_conn)) -> dict:
+    """Плоский список с глубиной и путём от корня."""
+    nodes = await entities.list_script_nodes(conn, script_id)
+    return {"script_id": script_id, "nodes": nodes}
+
+
 @router.get("/tags", response_model=Page[TagRead], tags=["tags"])
 async def list_tags(
     conn: AsyncConnection = Depends(get_conn),
@@ -648,6 +681,36 @@ async def campaign_summary(
 ) -> list[dict]:
     """Материализованная витрина эффективности кампаний."""
     return await operations.run_analytics(conn, "campaign_summary", {"campaign_id": campaign_id})
+
+
+@router.get("/analytics/script-funnel-depth", tags=["analytics"])
+async def script_funnel_depth(
+    conn: AsyncConnection = Depends(get_conn),
+    script_id: int | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+) -> list[dict]:
+    """Сколько звонков дошло до каждой глубины дерева и какая доля осталась."""
+    return await operations.run_analytics(
+        conn,
+        "script_funnel_depth",
+        {"script_id": script_id, "date_from": date_from, "date_to": date_to},
+    )
+
+
+@router.get("/analytics/script-dropoff", tags=["analytics"])
+async def script_dropoff(
+    conn: AsyncConnection = Depends(get_conn),
+    script_id: int | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+) -> list[dict]:
+    """Узлы, на которых неуспешный звонок закончился сбросом или возражением."""
+    return await operations.run_analytics(
+        conn,
+        "script_dropoff",
+        {"script_id": script_id, "date_from": date_from, "date_to": date_to},
+    )
 
 
 @router.post("/analytics/campaign-summary/refresh", tags=["analytics"])
