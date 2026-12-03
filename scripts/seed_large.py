@@ -1,4 +1,8 @@
-"""Набор для EXPLAIN: контакты >= 20 000, назначения >= 30 000, звонки >= 100 000.
+"""Набор для EXPLAIN: контакты >= 20 000, назначения >= 30 000, звонки >= 100 000, шаги >= 150 000.
+
+У звонков no_answer и busy шаги пишутся только на каждом третьем, иначе ранние
+попытки без разговора не добирают 150 000 строк. Остальные исходы получают
+2–5 шагов по дереву скрипта.
 
 Триггеры на время COPY отключаются (это может сделать только владелец таблиц,
 роль coldcall_migrator), затем attempts_count и статусы пересчитываются пакетом.
@@ -24,6 +28,7 @@ import psycopg
 
 from app.domain.regions import FEDERAL_DISTRICTS, federal_district, timezone_for_region
 from scripts.db import migrator_dsn
+from scripts.script_tree import insert_tree, path_keys, step_times
 
 UTC = timezone.utc
 RNG = random.Random(42)
@@ -37,7 +42,7 @@ def reset(conn: psycopg.Connection) -> None:
         """
         TRUNCATE TABLE
             audit_log, batch_import_errors, batch_import_jobs,
-            deals, calls, campaign_assignments, contact_tags,
+            call_steps, deals, calls, script_nodes, campaign_assignments, contact_tags,
             scripts, campaigns, contacts, companies, tags,
             operator_profiles, operators
         RESTART IDENTITY CASCADE
@@ -96,7 +101,9 @@ def main() -> None:
         )
         conn.execute("SELECT fn_recalculate_lead_scores()")
         conn.execute("SELECT fn_refresh_campaign_performance()")
-        conn.execute("ANALYZE operators, companies, contacts, campaign_assignments, calls, deals")
+        conn.execute(
+            "ANALYZE operators, companies, contacts, campaign_assignments, calls, deals, script_nodes, call_steps"
+        )
         conn.commit()
         counts = dict(
             conn.execute(
@@ -107,6 +114,7 @@ def main() -> None:
                 UNION ALL SELECT 'campaign_assignments', COUNT(*) FROM campaign_assignments
                 UNION ALL SELECT 'calls', COUNT(*) FROM calls
                 UNION ALL SELECT 'deals', COUNT(*) FROM deals
+                UNION ALL SELECT 'call_steps', COUNT(*) FROM call_steps
                 """
             ).fetchall()
         )
@@ -115,7 +123,12 @@ def main() -> None:
         print(f"{name:24} {value}")
     total = sum(counts.values())
     print(f"ключевых строк {total}, {elapsed:.1f} с")
-    if counts["contacts"] < 20000 or counts["campaign_assignments"] < 30000 or counts["calls"] < 100000:
+    if (
+        counts["contacts"] < 20000
+        or counts["campaign_assignments"] < 30000
+        or counts["calls"] < 100000
+        or counts["call_steps"] < 150000
+    ):
         raise SystemExit("Набор меньше требуемого объёма")
 
 
@@ -209,6 +222,10 @@ def build(conn: psycopg.Connection) -> None:
         "COPY scripts (campaign_id, version, title, body, is_active) FROM STDIN",
         scripts,
     )
+    node_index = {
+        row[0]: insert_tree(conn, row[0])
+        for row in conn.execute("SELECT id FROM scripts ORDER BY id").fetchall()
+    }
     copy_rows(
         conn,
         """
@@ -236,6 +253,7 @@ def build(conn: psycopg.Connection) -> None:
         """,
         call_rows(pending_calls),
     )
+    copy_call_steps(conn, node_index)
 
 
 def company_rows():
@@ -339,6 +357,59 @@ def call_rows(rows):
                 outcome,
                 "load",
             )
+
+
+def bulk_step_count(outcome: str, index: int) -> int:
+    """no_answer и busy получают два шага только на каждом третьем звонке.
+
+    Иначе ранние попытки без разговора оставляют около 100 000 шагов.
+    """
+    if outcome in ("no_answer", "busy"):
+        return 2 if index % 3 == 0 else 0
+    if outcome == "voicemail":
+        return 2
+    if outcome == "interested":
+        return 5
+    if outcome == "callback_requested":
+        return 4
+    return 3
+
+
+def copy_call_steps(conn: psycopg.Connection, node_index: dict[int, dict[str, int]]) -> None:
+    calls = conn.execute(
+        """
+        SELECT id, script_id, started_at, duration_sec, outcome::text
+        FROM calls
+        ORDER BY id
+        """
+    ).fetchall()
+
+    def rows():
+        for index, (call_id, script_id, started, duration, outcome) in enumerate(calls, start=1):
+            count = bulk_step_count(outcome, index)
+            if count == 0 or script_id not in node_index:
+                continue
+            nodes = node_index[script_id]
+            reaction = "positive" if outcome == "interested" else "hangup"
+            for step, key in enumerate(path_keys(outcome, count), start=1):
+                reached, step_duration = step_times(started, duration, count)[step - 1]
+                yield (
+                    call_id,
+                    nodes[key],
+                    step,
+                    reached,
+                    step_duration,
+                    reaction if step == count else "neutral",
+                )
+
+    copy_rows(
+        conn,
+        """
+        COPY call_steps (call_id, node_id, step_order, reached_at, duration_sec, client_reaction)
+        FROM STDIN
+        """,
+        rows(),
+    )
 
 
 def reconcile(conn: psycopg.Connection) -> None:
