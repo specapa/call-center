@@ -1,0 +1,27 @@
+erDiagram
+    operators ||--|| operator_profiles : "1:1 профиль"
+    operators ||--o{ campaign_assignments : "закреплён"
+    operators ||--o{ calls : "совершает"
+    operators ||--o{ deals : "ведёт"
+
+    companies ||--o{ contacts : "1:N"
+    companies ||--o{ deals : "покупатель"
+
+    contacts ||--o{ contact_tags : "M:N"
+    tags ||--o{ contact_tags : "M:N"
+    contacts ||--o{ campaign_assignments : "в очереди"
+    contacts ||--o{ calls : "абонент"
+    contacts ||--o{ deals : "лицо сделки"
+
+    campaigns ||--o{ scripts : "1:N версии"
+    campaigns ||--o{ campaign_assignments : "очередь"
+    scripts ||--o{ calls : "по скрипту"
+    scripts ||--o{ script_nodes : "дерево"
+    script_nodes ||--o{ script_nodes : "родитель"
+
+    campaign_assignments ||--o{ calls : "попытки"
+    calls ||--o| deals : "1:1 interested"
+    calls ||--o{ call_steps : "путь"
+    script_nodes ||--o{ call_steps : "узел"
+
+    batch_import_jobs ||--o{ batch_import_errors : "ошибки строк"
